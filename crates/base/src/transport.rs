@@ -11,9 +11,11 @@ use serde_json::Value;
 /// 送るもの。
 #[derive(Clone, Debug)]
 pub enum Outgoing {
+    /// `lsp-server` のメッセージ。
     Message(Message),
     /// 結果を JSON にしてある応答。
     Answer {
+        /// 応える要求の番号。
         id: RequestId,
         /// 正しい JSON であること。確かめずに、そのまま書く。
         result: String,
@@ -25,6 +27,7 @@ pub enum Outgoing {
 pub struct Incoming {
     /// 対のないサロゲートは、`U+FFFD` になっている。
     pub message: Message,
+    /// 対のないサロゲートの、もとの値。
     pub marked: Marked,
 }
 

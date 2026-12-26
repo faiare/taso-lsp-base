@@ -11,7 +11,9 @@ use serde_json::Value;
 /// 列の数え方。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Encoding {
+    /// UTF-8 のバイトの数。
     Utf8,
+    /// UTF-16 の単位の数。サロゲートペアは 2。
     Utf16,
 }
 
@@ -30,6 +32,7 @@ impl Encoding {
         }
     }
 
+    /// `initialize` の答えの `positionEncoding` に書く値。
     #[must_use]
     pub fn kind(self) -> PositionEncodingKind {
         match self {
@@ -94,6 +97,7 @@ impl Encoding {
         text.chars().map(|character| self.units(character)).sum()
     }
 
+    /// バイトの範囲の両端を、[`Self::position`] で変換したもの。
     #[must_use]
     pub fn range(self, source: &[u8], range: Range<usize>) -> lsp_types::Range {
         lsp_types::Range::new(
@@ -175,6 +179,7 @@ impl Positions {
             .unwrap_or_default()
     }
 
+    /// バイトの範囲の両端を、[`Self::position`] で変換したもの。両端とも `new` に渡しておく。
     #[must_use]
     pub fn range(&self, range: Range<usize>) -> lsp_types::Range {
         lsp_types::Range::new(self.position(range.start), self.position(range.end))
