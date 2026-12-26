@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use lsp_types::{Position, PositionEncodingKind, TextDocumentContentChangeEvent};
+use lsp_types::{Position, PositionEncodingKind};
 use serde_json::Value;
 
 /// 列の数え方。
@@ -52,7 +52,7 @@ impl Encoding {
     }
 
     /// [`Self::offset`] と、そこにある文字のサロゲートペアの間を指しているか。
-    fn locate(self, text: &str, position: Position) -> (usize, bool) {
+    pub(crate) fn locate(self, text: &str, position: Position) -> (usize, bool) {
         let Some(start) = line_start(text.as_bytes(), position.line as usize) else {
             return (text.len(), false);
         };
@@ -100,36 +100,6 @@ impl Encoding {
             self.position(source, range.start),
             self.position(source, range.end),
         )
-    }
-
-    /// `didChange` の変更を 1 つ当てる。範囲がなければ、全体を置き換える。
-    ///
-    /// 範囲の端がサロゲートペアの間にあれば、相手には片側が残る。Rust の文字列では表せないので、UTF-16 の
-    /// 長さが同じ `U+FFFD` を残し、後ろの位置をずらさない。
-    pub fn apply(self, text: &mut String, change: &TextDocumentContentChangeEvent) {
-        let Some(range) = change.range else {
-            text.clone_from(&change.text);
-            return;
-        };
-        let from = self.locate(text, range.start);
-        // 終わりが始まりより前にある、壊れた範囲は、始まりの位置への挿入とみなす。
-        let to = self.locate(text, range.end).max(from);
-        let ((start, splits_first), (mut end, splits_last)) = (from, to);
-        if !splits_first && !splits_last {
-            text.replace_range(start..end, &change.text);
-            return;
-        }
-        // 残る片側どうしが隣り合えば、相手の側と同じく 1 つの文字になる。
-        let mut units = Vec::new();
-        if splits_first {
-            units.extend(text[start..].encode_utf16().next());
-        }
-        units.extend(change.text.encode_utf16());
-        if splits_last {
-            units.extend(text[end..].encode_utf16().nth(1));
-            end += text[end..].chars().next().map_or(0, char::len_utf8);
-        }
-        text.replace_range(start..end, &String::from_utf16_lossy(&units));
     }
 }
 

@@ -6,6 +6,7 @@
 use std::io::{self, BufRead, Read as _, Write};
 
 use lsp_server::{Message, RequestId};
+use serde_json::Value;
 
 /// 送るもの。
 #[derive(Clone, Debug)]
@@ -19,12 +20,60 @@ pub enum Outgoing {
     },
 }
 
+/// 届いたもの。
+#[derive(Clone, Debug)]
+pub struct Incoming {
+    /// 対のないサロゲートは、`U+FFFD` になっている。
+    pub message: Message,
+    pub marked: Marked,
+}
+
+/// 知らせの中の、対のないサロゲートのもとの値。文書に反映するとき、[`crate::text::Text`] に渡す。
+///
+/// [`Default`] は、対のないサロゲートのないもの。
+#[derive(Clone, Debug, Default)]
+pub struct Marked(
+    /// 対のないサロゲートを、`U+FFFD` でなく、値の分かる別の文字（[`MARK`]）にして読んだ `params`。
+    ///
+    /// 同じ場所の文字を [`Incoming::message`] と比べれば、本物の `U+FFFD` や、もともとあった同じ文字と
+    /// 見分けられる。
+    Option<Value>,
+);
+
+/// サロゲートの値に足すと、私用領域の文字 `U+E000`〜`U+E7FF` になる。UTF-8 での長さは `U+FFFD` と同じ。
+const MARK: u16 = 0x800;
+
+impl Marked {
+    /// `didOpen` の文書の内容 `text` の中の、対のないサロゲートの場所と値。
+    pub(crate) fn opened(&self, text: &str) -> Vec<(usize, u16)> {
+        self.halves(text, |params| &params["textDocument"]["text"])
+    }
+
+    /// `didChange` の `at` 番目の変更の `text` の中の、対のないサロゲートの場所と値。
+    pub(crate) fn changed(&self, at: usize, text: &str) -> Vec<(usize, u16)> {
+        self.halves(text, |params| &params["contentChanges"][at]["text"])
+    }
+
+    fn halves(&self, text: &str, find: impl Fn(&Value) -> &Value) -> Vec<(usize, u16)> {
+        let Some(marked) = self.0.as_ref().and_then(|params| find(params).as_str()) else {
+            return Vec::new();
+        };
+        let replaced = text.match_indices(char::REPLACEMENT_CHARACTER);
+        let halves = replaced.filter_map(|(at, _)| {
+            let mark = marked.get(at..)?.chars().next()?;
+            let half = u16::try_from(u32::from(mark)).ok()?.checked_sub(MARK)?;
+            matches!(half, 0xd800..=0xdfff).then_some((at, half))
+        });
+        halves.collect()
+    }
+}
+
 /// 次のメッセージ。入力が閉じていれば、途中まで届いていても `None`。
 ///
 /// # Errors
 ///
 /// 壊れたメッセージは [`io::ErrorKind::InvalidData`]。続けて、その後ろを読める。ほかは、入力を読めないとき。
-pub fn read(input: &mut impl BufRead) -> io::Result<Option<Message>> {
+pub fn read(input: &mut impl BufRead) -> io::Result<Option<Incoming>> {
     let mut length = None;
     let mut line = Vec::new();
     loop {
@@ -51,18 +100,37 @@ pub fn read(input: &mut impl BufRead) -> io::Result<Option<Message>> {
         return Ok(None);
     }
     // 普通のメッセージを遅くしないよう、読めなかったときだけ直す。
-    if let Ok(message) = serde_json::from_slice(&body) {
-        return Ok(Some(message));
-    }
-    replace_unpaired_surrogates(&mut body);
-    serde_json::from_slice(&body).map(Some).map_err(invalid)
+    let error = match serde_json::from_slice(&body) {
+        Ok(message) => {
+            let marked = Marked::default();
+            return Ok(Some(Incoming { message, marked }));
+        }
+        Err(error) => error,
+    };
+    let Some(marked) = replace_unpaired_surrogates(&mut body) else {
+        return Err(invalid(error));
+    };
+    let message = serde_json::from_slice(&body).map_err(invalid)?;
+    // 文書の内容が届くのは、知らせだけ。
+    let marked = match message {
+        Message::Notification(_) => match serde_json::from_slice(&marked).map_err(invalid)? {
+            Message::Notification(notice) => Some(notice.params),
+            _ => None,
+        },
+        _ => None,
+    };
+    let marked = Marked(marked);
+    Ok(Some(Incoming { message, marked }))
 }
 
 /// JSON の文字列の、対のない `\ud800` などを `\ufffd` にする。
 ///
+/// 返すのは、代わりに値に [`MARK`] を足したもの。対のないものがなければ `None`。
+///
 /// JavaScript の文字列には、絵文字の片側だけを消した途中などで、対のないものがある。UTF-16 での長さは同じ
 /// なので、この後の編集の位置もずれない。
-fn replace_unpaired_surrogates(json: &mut [u8]) {
+fn replace_unpaired_surrogates(json: &mut [u8]) -> Option<Vec<u8>> {
+    let mut marked = None;
     let mut at = 0;
     while at < json.len() {
         if json[at] != b'\\' {
@@ -75,14 +143,18 @@ fn replace_unpaired_surrogates(json: &mut [u8]) {
             {
                 12
             }
-            Some(0xd800..=0xdfff) => {
-                json[at + 2..at + 6].copy_from_slice(b"fffd");
+            Some(half @ 0xd800..=0xdfff) => {
+                let digits = at + 2..at + 6;
+                let marked = marked.get_or_insert_with(|| json.to_vec());
+                marked[digits.clone()].copy_from_slice(format!("{:04x}", half + MARK).as_bytes());
+                json[digits].copy_from_slice(b"fffd");
                 6
             }
             // `\\ud800` の 2 つ目の `\` は、エスケープの始まりでない。
             _ => 2,
         };
     }
+    marked
 }
 
 /// `json` の `at` から始まる `\uXXXX` の値。

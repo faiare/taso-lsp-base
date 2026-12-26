@@ -4,7 +4,7 @@ use std::io::{self, BufReader, Read};
 
 use lsp_server::{Message, Notification, Request, RequestId, Response};
 use serde_json::{Value, json};
-use taso_lsp_base::transport::{Outgoing, read};
+use taso_lsp_base::transport::{Incoming, Outgoing, read};
 
 const NEXT: &str = r#"{"jsonrpc":"2.0","method":"next"}"#;
 
@@ -19,7 +19,10 @@ fn json_of(message: &Message) -> Value {
 /// 次に読めるのが `next` の知らせだけで、その後は終わりであること。
 fn assert_only_next_is_left(input: &mut &[u8], context: &str) {
     match read(input) {
-        Ok(Some(Message::Notification(sent))) => assert_eq!(sent.method, "next", "{context}"),
+        Ok(Some(Incoming {
+            message: Message::Notification(sent),
+            ..
+        })) => assert_eq!(sent.method, "next", "{context}"),
         other => panic!("{context}: {other:?}"),
     }
     let end = read(input);
@@ -30,7 +33,10 @@ fn assert_only_next_is_left(input: &mut &[u8], context: &str) {
 fn decoded(escaped: &str) -> String {
     let body = format!(r#"{{"jsonrpc":"2.0","method":"m","params":["{escaped}"]}}"#);
     match read(&mut framed(&body).as_slice()) {
-        Ok(Some(Message::Notification(sent))) => sent.params[0].as_str().unwrap().to_owned(),
+        Ok(Some(Incoming {
+            message: Message::Notification(sent),
+            ..
+        })) => sent.params[0].as_str().unwrap().to_owned(),
         other => panic!("{escaped}: {other:?}"),
     }
 }
@@ -165,6 +171,22 @@ fn the_rest_of_a_message_with_a_lone_surrogate_is_unchanged() {
 }
 
 #[test]
+fn lone_surrogates_in_requests_and_responses_are_replacement_characters() {
+    for body in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"m","params":["a\ud800"]}"#,
+        r#"{"jsonrpc":"2.0","id":1,"result":["a\ud800"]}"#,
+    ] {
+        let message = read(&mut framed(body).as_slice()).unwrap().unwrap().message;
+        let sent = match &message {
+            Message::Request(request) => &request.params,
+            Message::Response(_) => &json_of(&message)["result"],
+            Message::Notification(_) => panic!("{body}: {message:?}"),
+        };
+        assert_eq!(sent, &json!(["a\u{FFFD}"]), "{body}");
+    }
+}
+
+#[test]
 fn broken_escapes_are_invalid_data_and_the_next_message_is_read() {
     let start = r#"{"jsonrpc":"2.0","method":"m","params":[""#;
     for end in [
@@ -199,8 +221,8 @@ fn answers_are_read_like_responses_with_the_same_content() {
             };
             answer.write(&mut written).unwrap();
 
-            let expected = read(&mut expected.as_slice()).unwrap().unwrap();
-            let written = read(&mut written.as_slice()).unwrap().unwrap();
+            let expected = read(&mut expected.as_slice()).unwrap().unwrap().message;
+            let written = read(&mut written.as_slice()).unwrap().unwrap().message;
             assert!(matches!(written, Message::Response(_)), "{written:?}");
             assert_eq!(json_of(&written), json_of(&expected), "{id} {result}");
         }
@@ -259,7 +281,7 @@ fn messages_written_one_after_another_are_read_back_in_order() {
 
     let mut input = written.as_slice();
     for expected in messages.iter().chain([&answered, &messages[1]]) {
-        let message = read(&mut input).unwrap().unwrap();
+        let message = read(&mut input).unwrap().unwrap().message;
         assert_eq!(json_of(&message), json_of(expected));
     }
     assert!(read(&mut input).unwrap().is_none());

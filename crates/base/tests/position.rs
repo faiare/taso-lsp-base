@@ -1,6 +1,6 @@
 //! `taso_lsp_base::position` の結合試験。
 
-use lsp_types::{Position, PositionEncodingKind, Range, TextDocumentContentChangeEvent};
+use lsp_types::{Position, PositionEncodingKind, Range};
 use serde_json::{Value, json};
 use taso_lsp_base::position::{Encoding, Positions};
 
@@ -8,19 +8,6 @@ const ENCODINGS: [Encoding; 2] = [Encoding::Utf8, Encoding::Utf16];
 
 // 「あ」は UTF-8 で 3・UTF-16 で 1、「😀」は UTF-8 で 4・UTF-16 で 2。
 const TEXT: &str = "query\r\n$aあ😀 = 1;\n\n終";
-
-fn change(range: Option<[u32; 4]>, text: &str) -> TextDocumentContentChangeEvent {
-    TextDocumentContentChangeEvent {
-        range: range.map(|[line, column, end_line, end_column]| {
-            Range::new(
-                Position::new(line, column),
-                Position::new(end_line, end_column),
-            )
-        }),
-        range_length: None,
-        text: text.into(),
-    }
-}
 
 #[test]
 fn every_character_round_trips() {
@@ -141,93 +128,6 @@ fn sources_that_are_not_utf8_have_positions() {
         Position::new(1, 1)
     );
     assert_eq!(Encoding::Utf16.position(b"a", 9), Position::new(0, 1));
-}
-
-#[test]
-fn changes_are_applied_in_the_chosen_unit() {
-    let mut text = TEXT.to_owned();
-    Encoding::Utf16.apply(&mut text, &change(Some([1, 3, 1, 5]), "b"));
-    assert_eq!(text, "query\r\n$aあb = 1;\n\n終");
-    Encoding::Utf8.apply(&mut text, &change(Some([1, 2, 1, 5]), ""));
-    assert_eq!(text, "query\r\n$ab = 1;\n\n終");
-    Encoding::Utf16.apply(&mut text, &change(Some([0, 5, 2, 0]), " "));
-    assert_eq!(text, "query \n終");
-    // 終わりが始まりより前にある、壊れた範囲。
-    Encoding::Utf16.apply(&mut text, &change(Some([0, 5, 0, 1]), "!"));
-    assert_eq!(text, "query! \n終");
-    Encoding::Utf16.apply(&mut text, &change(None, "全体"));
-    assert_eq!(text, "全体");
-}
-
-#[test]
-fn a_half_left_of_a_surrogate_pair_becomes_a_replacement_character() {
-    // 「😀」と「😁」は UTF-16 で 2。列 1〜3 と 4〜6 にある。
-    for (range, inserted, expected) in [
-        ([0, 1, 0, 2], "", "a\u{FFFD}b😁c"),
-        ([0, 2, 0, 3], "", "a\u{FFFD}b😁c"),
-        ([0, 2, 0, 2], "x", "a\u{FFFD}x\u{FFFD}b😁c"),
-        ([0, 2, 0, 5], "x", "a\u{FFFD}x\u{FFFD}c"),
-        // 終わりが始まりより前にある、壊れた範囲。
-        ([0, 2, 0, 0], "x", "a\u{FFFD}x\u{FFFD}b😁c"),
-        ([0, 5, 0, 2], "x", "a😀b\u{FFFD}x\u{FFFD}c"),
-    ] {
-        let mut text = "a😀b😁c".to_owned();
-        Encoding::Utf16.apply(&mut text, &change(Some(range), inserted));
-        assert_eq!(text, expected, "{range:?} {inserted:?}");
-    }
-}
-
-#[test]
-fn halves_that_meet_become_one_character() {
-    // 「😀」の上位と「😁」の下位が隣り合うと、「😁」になる。
-    let mut text = "a😀😁b".to_owned();
-    Encoding::Utf16.apply(&mut text, &change(Some([0, 2, 0, 4]), ""));
-    assert_eq!(text, "a😁b");
-}
-
-#[test]
-fn both_ends_inside_surrogate_pairs_on_different_lines_are_kept() {
-    let mut text = "a😀b\nc😁d".to_owned();
-    Encoding::Utf16.apply(&mut text, &change(Some([0, 2, 1, 2]), "x"));
-    assert_eq!(text, "a\u{FFFD}x\u{FFFD}d");
-}
-
-/// UTF-16 の相手は、絵文字の途中も範囲の端にできる。UTF-16 の並びで同じ編集をした結果と比べる。
-#[test]
-fn every_utf16_change_matches_the_editor() {
-    let original = "a😀😁\nあ😀b\n\n😁";
-    let units: Vec<u16> = original.encode_utf16().collect();
-    let position = |at: usize| {
-        let before = &units[..at];
-        let newline = |unit: &u16| *unit == u16::from(b'\n');
-        let line = before.iter().filter(|unit| newline(unit)).count();
-        let start = before
-            .iter()
-            .rposition(newline)
-            .map_or(0, |found| found + 1);
-        Position::new(
-            u32::try_from(line).unwrap(),
-            u32::try_from(at - start).unwrap(),
-        )
-    };
-    for start in 0..=units.len() {
-        for end in 0..=units.len() {
-            for inserted in ["", "x", "😀", "😂\n"] {
-                // エディターの持つ UTF-16 の列を、そのまま切り貼りする。
-                let mut expected = units.clone();
-                expected.splice(start..end.max(start), inserted.encode_utf16());
-                let mut change = change(None, inserted);
-                change.range = Some(Range::new(position(start), position(end)));
-                let mut text = original.to_owned();
-                Encoding::Utf16.apply(&mut text, &change);
-                assert_eq!(
-                    text,
-                    String::from_utf16_lossy(&expected),
-                    "{start}..{end} {inserted:?}"
-                );
-            }
-        }
-    }
 }
 
 #[test]
