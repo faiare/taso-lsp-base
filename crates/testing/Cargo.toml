@@ -1,0 +1,22 @@
+[package]
+name = "taso-lsp-testing"
+version = "0.2.0"
+description = "Shared test client and LSP conformance checks of the language servers for Taso Code"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json = "1"
+
+# このクレートの試験の相手。依存として使うときは、ビルドされない。
+[[bin]]
+name = "taso-lsp-testing-fake"
+path = "tests/fake/server.rs"
+test = false
+doc = false
