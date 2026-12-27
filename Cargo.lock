@@ -161,10 +161,17 @@ dependencies = [
 
 [[package]]
 name = "taso-lsp-base"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "lsp-server",
  "lsp-types",
+ "serde_json",
+]
+
+[[package]]
+name = "taso-lsp-testing"
+version = "0.2.0"
+dependencies = [
  "serde_json",
 ]
 
