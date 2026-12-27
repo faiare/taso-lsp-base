@@ -408,6 +408,17 @@ fn all_following_messages_are_read_after_a_length_shorter_than_the_body() {
 }
 
 #[test]
+fn the_next_header_is_found_after_a_length_cutting_just_before_a_length_header_in_a_string() {
+    for name in ["Content-Length", "content-length"] {
+        let body = format!(r#"{{"jsonrpc":"2.0","method":"broken","params":["abc {name}: 5"]}}"#);
+        // 読み残しが本文の中の表記から始まり、次の本物のヘッダーと 1 行につながる長さ。
+        let length = body.find(name).unwrap();
+        let broken = with_headers(&format!("Content-Length: {length}\r\n"), &body);
+        assert_one_error_then_all_following(&broken, &following_messages(), name);
+    }
+}
+
+#[test]
 fn only_the_overrun_messages_are_lost_after_a_length_longer_than_the_body() {
     let first = framed(&numbered_body(FOLLOWING[0])).len();
     let header = first - numbered_body(FOLLOWING[0]).len();

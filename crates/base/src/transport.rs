@@ -91,12 +91,13 @@ pub fn read(input: &mut impl BufRead) -> io::Result<Option<Incoming>> {
         }
         // 読めない行は飛ばす。ここでやめると、残りのヘッダーと本文を、次のメッセージとして読んでしまう。
         let line = String::from_utf8_lossy(&line);
-        if let Some((name, value)) = line.split_once(':')
+        // 読み残しが `Content-Length:` で始まることもあるので、つながった行かどうかを先に見る。
+        if let Some(found) = length_after_body(&line) {
+            length = Some(found);
+        } else if let Some((name, value)) = line.split_once(':')
             && name.eq_ignore_ascii_case(CONTENT_LENGTH)
         {
             length = value.trim().parse::<u64>().ok();
-        } else if let Some(found) = length_after_body(&line) {
-            length = Some(found);
         }
     }
     let length = length.ok_or_else(|| invalid("no valid Content-Length"))?;
