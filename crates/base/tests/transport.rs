@@ -286,3 +286,221 @@ fn messages_written_one_after_another_are_read_back_in_order() {
     }
     assert!(read(&mut input).unwrap().is_none());
 }
+
+/// 本文つきで長さを間違えるときの、ふつうの本文。
+const BROKEN: &str = r#"{"jsonrpc":"2.0","method":"broken","params":["a"]}"#;
+
+const FOLLOWING: [&str; 5] = ["next0", "next1", "next2", "next3", "next4"];
+
+fn numbered_body(method: &str) -> String {
+    format!(r#"{{"jsonrpc":"2.0","method":"{method}"}}"#)
+}
+
+fn following_messages() -> Vec<u8> {
+    FOLLOWING
+        .iter()
+        .flat_map(|method| framed(&numbered_body(method)))
+        .collect()
+}
+
+/// `headers`（各行は `\r\n` で終わる）の後に、空行と `body` を続ける。
+fn with_headers(headers: &str, body: &str) -> Vec<u8> {
+    format!("{headers}\r\n{body}").into_bytes()
+}
+
+fn method_of(incoming: Incoming) -> String {
+    match incoming.message {
+        Message::Notification(sent) => sent.method,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// 終わりまで読み、読めた method 名と InvalidData の回数を返す。
+///
+/// 1 回の読み取りは 1 バイト以上進むはずなので、回数はバイト数を超えない。
+fn read_to_end(mut input: &[u8], context: &str) -> (Vec<String>, usize) {
+    let mut methods = Vec::new();
+    let mut errors = 0;
+    for _ in 0..=input.len() {
+        match read(&mut input) {
+            Ok(Some(incoming)) => methods.push(method_of(incoming)),
+            Ok(None) => return (methods, errors),
+            Err(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{context}");
+                errors += 1;
+            }
+        }
+    }
+    panic!("{context}: the input does not end");
+}
+
+/// InvalidData が 1 度だけ返り、その後に `following` の 5 つが順に読めること。
+fn assert_one_error_then_all_following(broken: &[u8], following: &[u8], context: &str) {
+    let bytes = [broken, following].concat();
+    let mut input = bytes.as_slice();
+
+    let error = read(&mut input).expect_err(context);
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{context}");
+    let (methods, errors) = read_to_end(input, context);
+    assert_eq!(methods, FOLLOWING, "{context}");
+    assert_eq!(errors, 0, "{context}");
+}
+
+/// 長さを読めないヘッダーの並び。
+const UNREADABLE_LENGTHS: [&str; 6] = [
+    "Content-Length: abc\r\n",
+    "Content-Length: -1\r\n",
+    "Content-Length: 18446744073709551616\r\n",
+    "Content-Length: 99999999999999999999999\r\n",
+    "Content-Type: application/vscode-jsonrpc\r\n",
+    "X-Content-Length: 1\r\n",
+];
+
+#[test]
+fn all_following_messages_are_read_after_a_body_of_unreadable_length() {
+    for headers in UNREADABLE_LENGTHS {
+        let broken = with_headers(headers, BROKEN);
+        assert_one_error_then_all_following(&broken, &following_messages(), headers);
+    }
+}
+
+#[test]
+fn recovery_works_for_bodies_ending_in_brackets_or_containing_a_length_header() {
+    for body in [
+        r#"[{"jsonrpc":"2.0","method":"broken"}]"#,
+        r#"{"jsonrpc":"2.0","method":"broken","params":["Content-Length: 5"]}"#,
+        r#"{"jsonrpc":"2.0","method":"broken","params":["Content-Length: 5\r\n\r\n"]}"#,
+        r#"["Content-Length: 5"]"#,
+    ] {
+        for headers in UNREADABLE_LENGTHS {
+            let context = format!("{headers:?} {body}");
+            let broken = with_headers(headers, body);
+            assert_one_error_then_all_following(&broken, &following_messages(), &context);
+        }
+    }
+}
+
+#[test]
+fn the_header_joined_to_a_leftover_body_is_found_in_any_case() {
+    for name in ["content-length", "CONTENT-LENGTH", "Content-length"] {
+        let following: Vec<u8> = FOLLOWING
+            .iter()
+            .flat_map(|method| {
+                let body = numbered_body(method);
+                with_headers(&format!("{name}: {}\r\n", body.len()), &body)
+            })
+            .collect();
+        for headers in UNREADABLE_LENGTHS {
+            let context = format!("{headers:?} {name}");
+            let broken = with_headers(headers, BROKEN);
+            assert_one_error_then_all_following(&broken, &following, &context);
+        }
+    }
+}
+
+#[test]
+fn all_following_messages_are_read_after_a_length_shorter_than_the_body() {
+    for length in [0, 1, BROKEN.len() / 2, BROKEN.len() - 1] {
+        let broken = with_headers(&format!("Content-Length: {length}\r\n"), BROKEN);
+        let context = format!("length {length}");
+        assert_one_error_then_all_following(&broken, &following_messages(), &context);
+    }
+}
+
+#[test]
+fn only_the_overrun_messages_are_lost_after_a_length_longer_than_the_body() {
+    let first = framed(&numbered_body(FOLLOWING[0])).len();
+    let header = first - numbered_body(FOLLOWING[0]).len();
+    // 食い込むバイト数と、失ってよいメッセージの数。
+    for (overrun, lost) in [
+        (1, 1),
+        (10, 1),
+        (header, 1),
+        (header + 5, 1),
+        (first - 1, 1),
+        (first, 1),
+        (first + 1, 2),
+        (first + header + 5, 2),
+    ] {
+        let length = BROKEN.len() + overrun;
+        let broken = with_headers(&format!("Content-Length: {length}\r\n"), BROKEN);
+        let bytes = [broken, following_messages()].concat();
+        let context = format!("overrun {overrun}");
+
+        let (methods, errors) = read_to_end(&bytes, &context);
+
+        assert!(errors >= 1, "{context}");
+        // 読めたものは後ろから連続していて、食い込まれていないものをすべて含む。
+        assert!(
+            methods.len() >= FOLLOWING.len() - lost,
+            "{context}: {methods:?}"
+        );
+        assert!(
+            FOLLOWING.ends_with(&methods.iter().map(String::as_str).collect::<Vec<_>>()),
+            "{context}: {methods:?}"
+        );
+    }
+}
+
+#[test]
+fn a_similarly_named_header_is_not_taken_as_the_length() {
+    for similar_first in [true, false] {
+        let following: Vec<u8> = FOLLOWING
+            .iter()
+            .flat_map(|method| {
+                let body = numbered_body(method);
+                let length = format!("Content-Length: {}\r\n", body.len());
+                let similar = "X-Content-Length: 1\r\n";
+                let headers = if similar_first {
+                    [similar, &length].concat()
+                } else {
+                    [&length, similar].concat()
+                };
+                with_headers(&headers, &body)
+            })
+            .collect();
+        let context = format!("similar first: {similar_first}");
+
+        let (methods, errors) = read_to_end(&following, &context);
+        assert_eq!(methods, FOLLOWING, "{context}");
+        assert_eq!(errors, 0, "{context}");
+
+        // 読み残した本文の後でも同じ。
+        let broken = with_headers("Content-Length: abc\r\n", BROKEN);
+        assert_one_error_then_all_following(&broken, &following, &context);
+    }
+}
+
+#[test]
+fn all_following_messages_are_read_after_several_broken_messages_in_a_row() {
+    let broken: Vec<u8> = UNREADABLE_LENGTHS
+        .iter()
+        .flat_map(|headers| with_headers(headers, BROKEN))
+        .collect();
+    let bytes = [broken, following_messages()].concat();
+
+    let (methods, errors) = read_to_end(&bytes, "in a row");
+
+    assert!(errors >= 1);
+    assert_eq!(methods, FOLLOWING);
+}
+
+#[test]
+fn an_input_of_only_broken_messages_comes_to_an_end() {
+    for headers in UNREADABLE_LENGTHS {
+        for body in [
+            "",
+            BROKEN,
+            r#"["Content-Length: 5"]"#,
+            "Content-Length: abc",
+        ] {
+            let context = format!("{headers:?} {body}");
+            let bytes = with_headers(headers, body).repeat(20);
+
+            let (methods, errors) = read_to_end(&bytes, &context);
+
+            assert!(errors >= 1, "{context}");
+            assert!(methods.is_empty(), "{context}: {methods:?}");
+        }
+    }
+}

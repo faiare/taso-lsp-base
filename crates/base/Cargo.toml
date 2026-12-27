@@ -1,6 +1,6 @@
 [package]
 name = "taso-lsp-base"
-version = "0.1.0"
+version = "0.1.1"
 description = "Shared foundation of the language servers for Taso Code"
 edition.workspace = true
 rust-version.workspace = true

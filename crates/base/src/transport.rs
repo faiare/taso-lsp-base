@@ -75,7 +75,9 @@ impl Marked {
 ///
 /// # Errors
 ///
-/// 壊れたメッセージは [`io::ErrorKind::InvalidData`]。続けて、その後ろを読める。ほかは、入力を読めないとき。
+/// 壊れたメッセージは [`io::ErrorKind::InvalidData`]。続けて、その後ろを読める。長さが読めないか、本文と
+/// 合わないときは、読み残した本文を飛ばして次のメッセージを探すので、`InvalidData` が続いたり、いくつかの
+/// メッセージを失ったりすることがある。ほかは、入力を読めないとき。
 pub fn read(input: &mut impl BufRead) -> io::Result<Option<Incoming>> {
     let mut length = None;
     let mut line = Vec::new();
@@ -90,9 +92,11 @@ pub fn read(input: &mut impl BufRead) -> io::Result<Option<Incoming>> {
         // 読めない行は飛ばす。ここでやめると、残りのヘッダーと本文を、次のメッセージとして読んでしまう。
         let line = String::from_utf8_lossy(&line);
         if let Some((name, value)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("Content-Length")
+            && name.eq_ignore_ascii_case(CONTENT_LENGTH)
         {
             length = value.trim().parse::<u64>().ok();
+        } else if let Some(found) = length_after_body(&line) {
+            length = Some(found);
         }
     }
     let length = length.ok_or_else(|| invalid("no valid Content-Length"))?;
@@ -124,6 +128,21 @@ pub fn read(input: &mut impl BufRead) -> io::Result<Option<Incoming>> {
     };
     let marked = Marked(marked);
     Ok(Some(Incoming { message, marked }))
+}
+
+const CONTENT_LENGTH: &str = "Content-Length";
+
+/// 読み残した本文のすぐ後に続く `Content-Length` の値。
+///
+/// 本文の終わりには改行がないので、長さの分からなかった本文は、次のメッセージの最初のヘッダーと 1 行になる。
+/// ここで拾わないと、その次の本文も読み残し、後ろのメッセージをすべて失う。
+fn length_after_body(line: &str) -> Option<u64> {
+    let (before, value) = line.rsplit_once(':')?;
+    let at = before.len().checked_sub(CONTENT_LENGTH.len())?;
+    let (body, name) = before.split_at_checked(at)?;
+    // `X-Content-Length` のような、別のヘッダーは拾わない。
+    let follows_body = body.ends_with(['}', ']']) && name.eq_ignore_ascii_case(CONTENT_LENGTH);
+    follows_body.then(|| value.trim().parse().ok())?
 }
 
 /// JSON の文字列の、対のない `\ud800` などを `\ufffd` にする。
